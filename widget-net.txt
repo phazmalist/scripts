@@ -1,0 +1,512 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+USER_NAME="$(id -un)"
+GROUP_NAME="$(id -gn)"
+SERP_ROOT="${HOME}/.local/share/serpantinum"
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/serpantinum"
+
+BASE="$(
+  find "${SERP_ROOT}/versions" -maxdepth 3 -type d -path "*/src/quickshell" 2>/dev/null \
+    | sort -r | head -n 1
+)"
+if [[ -z "${BASE:-}" ]]; then
+  echo "ERROR: не найден каталог src/quickshell в ${SERP_ROOT}/versions" >&2
+  exit 1
+fi
+
+echo "Target Quickshell dir: ${BASE}"
+
+# 1. Скрипт-кэшер сети (~/.local/bin/net-stat.sh)
+mkdir -p "${HOME}/.local/bin" "${CACHE_DIR}"
+cat << 'EOF' > "${HOME}/.local/bin/net-stat.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+
+IFACE="${1:-$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')}"
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/serpantinum"
+STATE_FILE="${CACHE_DIR}/net.prev"
+OUT_FILE="${CACHE_DIR}/net.json"
+TMP_FILE="${OUT_FILE}.tmp.$$"
+
+mkdir -p "${CACHE_DIR}"
+
+if [[ -z "${IFACE:-}" || ! -r "/sys/class/net/${IFACE}/statistics/rx_bytes" ]]; then
+  printf '{"iface":"none","rx_kbs":0,"tx_kbs":0,"state":"down"}\n' > "${TMP_FILE}"
+  mv -f "${TMP_FILE}" "${OUT_FILE}"
+  exit 0
+fi
+
+RX="$(cat "/sys/class/net/${IFACE}/statistics/rx_bytes")"
+TX="$(cat "/sys/class/net/${IFACE}/statistics/tx_bytes")"
+NOW="$(date +%s)"
+
+RX_KBS=0
+TX_KBS=0
+
+if [[ -r "${STATE_FILE}" ]]; then
+  read -r PREV_TS PREV_RX PREV_TX < "${STATE_FILE}" || true
+  DT=$((NOW - ${PREV_TS:-0}))
+  if (( DT > 0 && RX >= ${PREV_RX:-0} && TX >= ${PREV_TX:-0} )); then
+    RX_KBS=$(( (RX - PREV_RX) / DT / 1024 ))
+    TX_KBS=$(( (TX - PREV_TX) / DT / 1024 ))
+  fi
+fi
+
+printf '%s %s %s\n' "${NOW}" "${RX}" "${TX}" > "${STATE_FILE}"
+printf '{"iface":"%s","rx_kbs":%s,"tx_kbs":%s,"state":"up"}\n' "${IFACE}" "${RX_KBS}" "${TX_KBS}" > "${TMP_FILE}"
+mv -f "${TMP_FILE}" "${OUT_FILE}"
+EOF
+chmod +x "${HOME}/.local/bin/net-stat.sh"
+
+# 2. Фоновый systemd --user таймер (каждые 2 сек)
+mkdir -p "${HOME}/.config/systemd/user"
+cat << 'EOF' > "${HOME}/.config/systemd/user/serpantinum-net.service"
+[Unit]
+Description=Serpantinum network cache updater
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/net-stat.sh
+EOF
+
+cat << 'EOF' > "${HOME}/.config/systemd/user/serpantinum-net.timer"
+[Unit]
+Description=Update Serpantinum net.json every 2 seconds
+
+[Timer]
+OnBootSec=1s
+OnUnitActiveSec=2s
+AccuracySec=500ms
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now serpantinum-net.timer
+
+# Прогрев кэша (два прохода для расчёта дельты)
+"${HOME}/.local/bin/net-stat.sh"
+sleep 1
+"${HOME}/.local/bin/net-stat.sh"
+
+# 3. Выравниваем права на директорию serpantinum, если есть проблемы с записью
+if [[ ! -w "${BASE}/widgets/faces/qmldir" || ! -w "${BASE}/widgets/WidgetRegistry.qml" ]]; then
+  echo "Fixing ownership on ${SERP_ROOT}..."
+  sudo chown -R "${USER_NAME}:${GROUP_NAME}" "${SERP_ROOT}"
+  chmod -R u+rwX "${SERP_ROOT}"
+fi
+
+# 4. QML-файлы виджета Net (default, circle, graph)
+FACE_DIR="${BASE}/widgets/faces/net"
+mkdir -p "${FACE_DIR}"
+
+cat << 'EOF' > "${FACE_DIR}/NetFace.qml"
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import "../../../reusables"
+import "../../../"
+
+Item {
+    id: root
+    anchors.fill: parent
+    clip: true
+
+    property bool previewMode: false
+    property real surfaceOpacity: 1.0
+
+    property string iface: "wlp0s20f3"
+    property int rxKbs: 0
+    property int txKbs: 0
+    property string state: "up"
+
+    function formatSpeed(kbs) {
+        if (kbs >= 1024) return (kbs / 1024).toFixed(1) + " MB/s";
+        return kbs + " KB/s";
+    }
+
+    FileView {
+        id: netFile
+        path: (Quickshell.env("XDG_CACHE_HOME") || (Quickshell.env("HOME") + "/.cache")) + "/serpantinum/net.json"
+        watchChanges: !root.previewMode
+        printErrors: false
+
+        function parseRaw(raw) {
+            let s = (raw || "").trim();
+            if (!s) return;
+            try {
+                let d = JSON.parse(s);
+                root.iface = d.iface || "none";
+                root.rxKbs = Number(d.rx_kbs || 0);
+                root.txKbs = Number(d.tx_kbs || 0);
+                root.state = d.state || "down";
+            } catch (e) {}
+        }
+
+        onLoaded: parseRaw(text())
+        onFileChanged: reload()
+    }
+
+    Component.onCompleted: {
+        if (root.previewMode) {
+            root.iface = "wlp0s20f3";
+            root.rxKbs = 420;
+            root.txKbs = 85;
+            root.state = "up";
+        }
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: Qt.alpha(ThemeBackend.surface0, ThemeBackend.elementOpacity * root.surfaceOpacity)
+        radius: ThemeBackend.clampedBorderRadius !== undefined ? ThemeBackend.clampedBorderRadius : 16
+        clip: true
+
+        WallpaperBlur {
+            z: -1
+            opacity: root.surfaceOpacity
+            anchors.fill: parent
+            radius: parent.radius
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 6
+
+            RowLayout {
+                Layout.fillWidth: true
+                Text {
+                    text: "󰖩 " + root.iface
+                    color: ThemeBackend.blue
+                    font.family: ThemeBackend.fontFamily
+                    font.pixelSize: 13
+                    font.bold: true
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: root.state
+                    color: root.state === "up" ? ThemeBackend.green : ThemeBackend.red
+                    font.family: ThemeBackend.fontFamily
+                    font.pixelSize: 11
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Text {
+                    text: "↓ RX"
+                    color: ThemeBackend.subtext0
+                    font.family: ThemeBackend.fontFamily
+                    font.pixelSize: 12
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: root.formatSpeed(root.rxKbs)
+                    color: ThemeBackend.text
+                    font.family: ThemeBackend.fontFamily
+                    font.pixelSize: 13
+                    font.bold: true
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Text {
+                    text: "↑ TX"
+                    color: ThemeBackend.subtext0
+                    font.family: ThemeBackend.fontFamily
+                    font.pixelSize: 12
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: root.formatSpeed(root.txKbs)
+                    color: ThemeBackend.text
+                    font.family: ThemeBackend.fontFamily
+                    font.pixelSize: 13
+                    font.bold: true
+                }
+            }
+        }
+    }
+}
+EOF
+
+cat << 'EOF' > "${FACE_DIR}/NetFaceCircle.qml"
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "../../../reusables"
+import "../../../"
+
+Item {
+    id: root
+    anchors.fill: parent
+    clip: true
+
+    property bool previewMode: false
+    property real surfaceOpacity: 1.0
+    property int rxKbs: 0
+    property int txKbs: 0
+
+    FileView {
+        id: netFile
+        path: (Quickshell.env("XDG_CACHE_HOME") || (Quickshell.env("HOME") + "/.cache")) + "/serpantinum/net.json"
+        watchChanges: !root.previewMode
+        printErrors: false
+        function parseRaw(raw) {
+            let s = (raw || "").trim();
+            if (!s) return;
+            try {
+                let d = JSON.parse(s);
+                root.rxKbs = Number(d.rx_kbs || 0);
+                root.txKbs = Number(d.tx_kbs || 0);
+                ring.requestPaint();
+            } catch (e) {}
+        }
+        onLoaded: parseRaw(text())
+        onFileChanged: reload()
+    }
+
+    Component.onCompleted: {
+        if (root.previewMode) {
+            root.rxKbs = 420;
+            root.txKbs = 85;
+        }
+        ring.requestPaint();
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: Qt.alpha(ThemeBackend.surface0, ThemeBackend.elementOpacity * root.surfaceOpacity)
+        radius: ThemeBackend.clampedBorderRadius !== undefined ? ThemeBackend.clampedBorderRadius : 16
+        clip: true
+
+        WallpaperBlur {
+            z: -1
+            opacity: root.surfaceOpacity
+            anchors.fill: parent
+            radius: parent.radius
+        }
+
+        Canvas {
+            id: ring
+            anchors.centerIn: parent
+            width: Math.min(parent.width, parent.height) - 24
+            height: width
+            onPaint: {
+                let ctx = getContext("2d");
+                ctx.clearRect(0, 0, width, height);
+                let cx = width / 2, cy = height / 2, r = Math.max(8, Math.min(cx, cy) - 7);
+                ctx.lineWidth = 7;
+                ctx.strokeStyle = Qt.alpha(ThemeBackend.overlay0, 0.35);
+                ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+
+                let frac = Math.min(1.0, root.rxKbs / 10240.0);
+                ctx.strokeStyle = ThemeBackend.green;
+                ctx.beginPath(); ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac); ctx.stroke();
+            }
+        }
+
+        Column {
+            anchors.centerIn: parent
+            spacing: 2
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "↓ RX"
+                color: ThemeBackend.subtext0
+                font.family: ThemeBackend.fontFamily
+                font.pixelSize: 10
+            }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: root.rxKbs >= 1024 ? (root.rxKbs / 1024).toFixed(1) + "M" : root.rxKbs + "K"
+                color: ThemeBackend.text
+                font.family: ThemeBackend.fontFamily
+                font.pixelSize: 15
+                font.bold: true
+            }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "↑ " + (root.txKbs >= 1024 ? (root.txKbs / 1024).toFixed(1) + "M" : root.txKbs + "K")
+                color: ThemeBackend.subtext1
+                font.family: ThemeBackend.fontFamily
+                font.pixelSize: 10
+            }
+        }
+    }
+}
+EOF
+
+cat << 'EOF' > "${FACE_DIR}/NetFaceGraph.qml"
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import "../../../reusables"
+import "../../../"
+
+Item {
+    id: root
+    anchors.fill: parent
+    clip: true
+
+    property bool previewMode: false
+    property real surfaceOpacity: 1.0
+    property int rxKbs: 0
+    property int txKbs: 0
+    property var rxHistory: []
+
+    FileView {
+        id: netFile
+        path: (Quickshell.env("XDG_CACHE_HOME") || (Quickshell.env("HOME") + "/.cache")) + "/serpantinum/net.json"
+        watchChanges: !root.previewMode
+        printErrors: false
+        function parseRaw(raw) {
+            let s = (raw || "").trim();
+            if (!s) return;
+            try {
+                let d = JSON.parse(s);
+                root.rxKbs = Number(d.rx_kbs || 0);
+                root.txKbs = Number(d.tx_kbs || 0);
+                let arr = root.rxHistory.slice();
+                arr.push(root.rxKbs);
+                if (arr.length > 30) arr.shift();
+                root.rxHistory = arr;
+                chart.requestPaint();
+            } catch (e) {}
+        }
+        onLoaded: parseRaw(text())
+        onFileChanged: reload()
+    }
+
+    Component.onCompleted: {
+        if (root.previewMode) {
+            root.rxHistory = [120, 340, 220, 680, 510, 890];
+            root.rxKbs = 890;
+            root.txKbs = 140;
+        }
+        chart.requestPaint();
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: Qt.alpha(ThemeBackend.surface0, ThemeBackend.elementOpacity * root.surfaceOpacity)
+        radius: ThemeBackend.clampedBorderRadius !== undefined ? ThemeBackend.clampedBorderRadius : 16
+        clip: true
+
+        WallpaperBlur {
+            z: -1
+            opacity: root.surfaceOpacity
+            anchors.fill: parent
+            radius: parent.radius
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 6
+
+            RowLayout {
+                Layout.fillWidth: true
+                Text {
+                    text: "↓ " + (root.rxKbs >= 1024 ? (root.rxKbs / 1024).toFixed(1) + " MB/s" : root.rxKbs + " KB/s")
+                    color: ThemeBackend.green
+                    font.family: ThemeBackend.fontFamily
+                    font.pixelSize: 13
+                    font.bold: true
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: "↑ " + (root.txKbs >= 1024 ? (root.txKbs / 1024).toFixed(1) + " MB/s" : root.txKbs + " KB/s")
+                    color: ThemeBackend.subtext0
+                    font.family: ThemeBackend.fontFamily
+                    font.pixelSize: 11
+                }
+            }
+
+            Canvas {
+                id: chart
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                onPaint: {
+                    let ctx = getContext("2d");
+                    ctx.clearRect(0, 0, width, height);
+                    let pts = root.rxHistory;
+                    if (!pts || pts.length < 2) return;
+                    let maxV = Math.max(1, Math.max.apply(null, pts));
+
+                    ctx.lineWidth = 2;
+                    ctx.strokeStyle = ThemeBackend.green;
+                    ctx.beginPath();
+                    for (let i = 0; i < pts.length; i++) {
+                        let x = (i / (pts.length - 1)) * width;
+                        let y = height - (pts[i] / maxV) * (height - 8) - 4;
+                        if (i === 0) ctx.moveTo(x, y);
+                        else ctx.lineTo(x, y);
+                    }
+                    ctx.stroke();
+                }
+            }
+        }
+    }
+}
+EOF
+
+# 5. Регистрация в qmldir и WidgetRegistry.qml (с бэкапом)
+python3 - "${BASE}" << 'EOF'
+import re
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+qmldir = base / "widgets/faces/qmldir"
+qtxt = qmldir.read_text(encoding="utf-8")
+for entry in (
+    "NetFace 1.0 net/NetFace.qml",
+    "NetFaceCircle 1.0 net/NetFaceCircle.qml",
+    "NetFaceGraph 1.0 net/NetFaceGraph.qml",
+):
+    if entry not in qtxt:
+        qtxt = qtxt.rstrip() + "\n" + entry + "\n"
+qmldir.write_text(qtxt, encoding="utf-8")
+
+reg = base / "widgets/WidgetRegistry.qml"
+bak = reg.with_suffix(".qml.bak_installer")
+if not bak.exists():
+    bak.write_text(reg.read_text(encoding="utf-8"), encoding="utf-8")
+
+rtxt = reg.read_text(encoding="utf-8")
+net_block = '''        "net": {
+            defaultVariant: "default",
+            name: "Net",
+            category: "system",
+            icon: String.fromCodePoint(0xF05A9),
+            defaultWidth: 220,
+            defaultHeight: 130,
+            variants: {
+                "default": { file: "faces/net/NetFace.qml",       props: {}, icon: "1", label: I18n.t("widgets.variants.default") },
+                "circle":  { file: "faces/net/NetFaceCircle.qml", props: {}, icon: "2", label: I18n.t("widgets.variants.circle", "Circle") },
+                "graph":   { file: "faces/net/NetFaceGraph.qml",  props: {}, icon: "3", label: I18n.t("widgets.variants.graph", "Graph") }
+            }
+        },'''
+
+pattern = re.compile(r'        "net": \{.*?\n        \},', flags=re.S)
+if pattern.search(rtxt):
+    rtxt = pattern.sub(net_block, rtxt, count=1)
+else:
+    anchor = '        "disk": {'
+    if anchor not in rtxt:
+        raise SystemExit("ERROR: не найден блок net и якорь disk в WidgetRegistry.qml")
+    rtxt = rtxt.replace(anchor, net_block + "\n" + anchor, 1)
+
+reg.write_text(rtxt, encoding="utf-8")
+print("OK: qmldir и WidgetRegistry.qml обновлены")
+EOF
+
+# 6. Мягкий релоад без pkill
+qs ipc call shell reload 2>/dev/null || true
+echo "DONE. Cache: $(cat "${CACHE_DIR}/net.json")"
